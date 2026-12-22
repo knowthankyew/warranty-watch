@@ -10,6 +10,7 @@ build
 *.log
 .DS_Store
 .vitest/
+test-results/
 
 # Agent Steering & Local Specs
 .kiro/

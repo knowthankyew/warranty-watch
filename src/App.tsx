@@ -11,12 +11,11 @@ import { DisputeLetterGenerator } from './components/DisputeLetterGenerator';
 import { ExportModal } from './components/ExportModal';
 import { GroundedSourcesModal } from './components/GroundedSourcesModal';
 import { PrivacyAuditModal } from './components/PrivacyAuditModal';
-import { analyzeWarrantyText } from './legal/parser';
+import { runWarrantyAnalysisSession, burnWarrantyAppSession } from './legal/session-lifecycle';
 import { mapHandoffToWarrantyAnalysis } from './legal/handoff-adapter';
 import { SampleWarranty, LegalAnalysisResult } from './legal/types';
 import { SAMPLE_WARRANTIES } from './legal/sampleWarranties';
 import { telemetry } from './legal/telemetry';
-import { terminateOcrWorker } from './legal/ocr';
 import { ShieldCheck, Download, Lock, AlertTriangle } from 'lucide-react';
 
 export function App() {
@@ -55,22 +54,13 @@ export function App() {
 
   // Trigger Legal Analysis
   const handleAnalyze = () => {
-    if (!inputText.trim()) return;
-    const span = telemetry.startSpan('analyze_warranty', { product_type: productType, state: selectedState, char_count: inputText.length });
-    telemetry.recordAuditEvent('document_ingested', `Ingested warranty document (${inputText.length} chars)`, { product_type: productType, state: selectedState });
-    const result = analyzeWarrantyText(inputText, productType, selectedState);
-    telemetry.recordAuditEvent('rules_evaluated', `Evaluated warranty against Magnuson-Moss and ${result.lemonLawInfo.stateName} lemon laws`, {
-      warranty_type: result.warrantyType,
-      protection_score: result.protectionScore,
-      redflag_count: result.redFlags.length,
-      is_compliant: result.magnusonMossCompliance.isCompliant,
+    const result = runWarrantyAnalysisSession({
+      inputText,
+      productType,
+      selectedState,
+      telemetryInstance: telemetry,
     });
-    span.end('OK', {
-      warranty_type: result.warrantyType,
-      protection_score: result.protectionScore,
-      redflag_count: result.redFlags.length,
-      is_compliant: result.magnusonMossCompliance.isCompliant,
-    });
+    if (!result) return;
     setAnalysisResult(result);
     setAnalysisSource('text');
     setActiveTab('overview');
@@ -87,21 +77,13 @@ export function App() {
     else if (sample.category.includes('Tool')) category = PRODUCT_CATEGORIES[3];
     setProductType(category);
 
-    const span = telemetry.startSpan('analyze_warranty', { product_type: category, state: selectedState, char_count: sample.text.length });
-    telemetry.recordAuditEvent('document_ingested', `Loaded preset: ${sample.title}`, { product_type: category, state: selectedState });
-    const result = analyzeWarrantyText(sample.text, sample.category, selectedState);
-    telemetry.recordAuditEvent('rules_evaluated', `Evaluated warranty against Magnuson-Moss and ${result.lemonLawInfo.stateName} lemon laws`, {
-      warranty_type: result.warrantyType,
-      protection_score: result.protectionScore,
-      redflag_count: result.redFlags.length,
-      is_compliant: result.magnusonMossCompliance.isCompliant,
+    const result = runWarrantyAnalysisSession({
+      inputText: sample.text,
+      productType: category,
+      selectedState,
+      telemetryInstance: telemetry,
     });
-    span.end('OK', {
-      warranty_type: result.warrantyType,
-      protection_score: result.protectionScore,
-      redflag_count: result.redFlags.length,
-      is_compliant: result.magnusonMossCompliance.isCompliant,
-    });
+    if (!result) return;
     setAnalysisResult(result);
     setAnalysisSource('text');
     setActiveTab('overview');
@@ -115,14 +97,13 @@ export function App() {
       return;
     }
     if (inputText.trim() && (analysisSource === 'text' || analysisSource === null)) {
-      const span = telemetry.startSpan('analyze_warranty', { product_type: productType, state: newState, char_count: inputText.length });
-      const result = analyzeWarrantyText(inputText, productType, newState);
-      span.end('OK', {
-        warranty_type: result.warrantyType,
-        protection_score: result.protectionScore,
-        redflag_count: result.redFlags.length,
-        is_compliant: result.magnusonMossCompliance.isCompliant,
+      const result = runWarrantyAnalysisSession({
+        inputText,
+        productType,
+        selectedState: newState,
+        telemetryInstance: telemetry,
       });
+      if (!result) return;
       setAnalysisResult(result);
       setAnalysisSource('text');
     }
@@ -136,72 +117,17 @@ export function App() {
   };
 
   const handleBurnData = async () => {
-    const cleanupPromises: Promise<unknown>[] = [terminateOcrWorker().catch(() => {})];
-    telemetry.burn();
-    clearHandoff();
-    handledPayloadRef.current = null;
-
-    try {
-      localStorage.clear();
-    } catch {
-      // storage clear best-effort
-    }
-
-    try {
-      sessionStorage.clear();
-    } catch {
-      // storage clear best-effort
-    }
-
-    if (typeof window !== 'undefined' && 'caches' in window) {
-      cleanupPromises.push(
-        window.caches
-          .keys()
-          .then((keys) => Promise.allSettled(keys.map((k) => window.caches.delete(k))))
-          .catch(() => {})
-      );
-    }
-
-    if (typeof window !== 'undefined' && 'indexedDB' in window) {
-      const deleteDbByName = (name: string) =>
-        new Promise<void>((resolve, reject) => {
-          try {
-            const req = indexedDB.deleteDatabase(name);
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error || new Error(`Failed to delete database ${name}`));
-            req.onblocked = () => reject(new Error(`IndexedDB delete blocked for ${name}`));
-          } catch (err) {
-            reject(err);
-          }
-        });
-
-      if (typeof indexedDB.databases === 'function') {
-        cleanupPromises.push(
-          indexedDB
-            .databases()
-            .then(async (dbs) => {
-              const names = dbs
-                .map((db) => db.name)
-                .filter((name): name is string => typeof name === 'string' && name.length > 0);
-              await Promise.all(names.map((name) => deleteDbByName(name)));
-            })
-        );
-      } else {
-        const knownDbs = ['warranty-watch', 'warranty-watch-storage', 'keyval-store'];
-        cleanupPromises.push(
-          Promise.all(knownDbs.map((name) => deleteDbByName(name)))
-        );
-      }
-    }
-
-    if (cleanupPromises.length > 0) {
-      await Promise.all(cleanupPromises);
-    }
-
-    setAnalysisResult(null);
-    setAnalysisSource(null);
-    setInputText('');
-    setActiveTab('overview');
+    await burnWarrantyAppSession({
+      telemetryInstance: telemetry,
+      clearHandoff,
+      onStateCleared: () => {
+        handledPayloadRef.current = null;
+        setAnalysisResult(null);
+        setAnalysisSource(null);
+        setInputText('');
+        setActiveTab('overview');
+      },
+    });
   };
 
   return (
