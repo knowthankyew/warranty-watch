@@ -28,6 +28,7 @@ export function App() {
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showSourcesModal, setShowSourcesModal] = useState<boolean>(false);
   const [showPrivacyAuditModal, setShowPrivacyAuditModal] = useState<boolean>(false);
+  const [burnWarning, setBurnWarning] = useState<string | null>(null);
 
   const claims = telemetry.getPrivacyClaims();
   const { payload: handoffPayload, isHandoffActive, clearHandoff } = useKTYHandoff('warranty-watch');
@@ -117,7 +118,7 @@ export function App() {
   };
 
   const handleBurnData = async () => {
-    await burnWarrantyAppSession({
+    const burnResult = await burnWarrantyAppSession({
       telemetryInstance: telemetry,
       clearHandoff,
       onStateCleared: () => {
@@ -128,6 +129,13 @@ export function App() {
         setActiveTab('overview');
       },
     });
+    if (!burnResult.complete) {
+      setBurnWarning(
+        `Burn incomplete: in-memory data was cleared, but some browser storage could not be deleted (${burnResult.failures.join('; ')}). Close other tabs and retry.`
+      );
+    } else {
+      setBurnWarning(null);
+    }
   };
 
   return (
@@ -159,6 +167,25 @@ export function App() {
         onOpenPrivacyAudit={() => setShowPrivacyAuditModal(true)}
         onBurnData={handleBurnData}
       />
+
+      {burnWarning && (
+        <div
+          role="alert"
+          className="bg-amber-950/90 border-b border-amber-500/60 text-amber-200 px-6 py-2.5 flex items-center justify-between gap-4 text-xs"
+        >
+          <div className="flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+            <span>{burnWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBurnWarning(null)}
+            className="px-2 py-0.5 rounded bg-amber-900 hover:bg-amber-800 text-amber-100 font-semibold cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
         

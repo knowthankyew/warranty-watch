@@ -251,12 +251,14 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
 
       let appState = { analysisResult: appAnalysis, inputText: SAMPLES[0].text, activeTab: 'redflags' };
 
-      await burnSession({
+      const burnRes = await burnSession({
         telemetryInstance: appTm,
         clearHandoff: () => { handoffCleared += 1; },
         onStateCleared: () => { appState = { analysisResult: null, inputText: '', activeTab: 'overview' }; },
       });
 
+      assert.equal(burnRes.complete, true);
+      assert.deepEqual(burnRes.failures, []);
       assert.equal(handoffCleared, 1);
       assert.equal(localCleared, 1);
       assert.equal(sessionCleared, 1);
@@ -289,7 +291,7 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
       const { TelemetryManager: IsolatedTM } = telemetryMod;
       let cleared = false;
       let appState = { analysisResult: { score: 42 }, inputText: 'secret warranty' };
-      await burnSession({
+      const burnRes = await burnSession({
         telemetryInstance: new IsolatedTM(),
         clearHandoff: () => {},
         onStateCleared: () => {
@@ -300,6 +302,8 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
       assert.equal(cleared, true);
       assert.equal(appState.analysisResult, null);
       assert.equal(appState.inputText, '');
+      assert.equal(burnRes.complete, false);
+      assert.ok(burnRes.failures.some((f) => f.includes('blocked')));
     `);
 
     // IndexedDB databases() rejection must NOT prevent onStateCleared from wiping UI state
@@ -313,12 +317,14 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
       const { burnWarrantyAppSession: burnSession } = lifecycleMod;
       const { TelemetryManager: IsolatedTM } = telemetryMod;
       let cleared = false;
-      await burnSession({
+      const burnRes = await burnSession({
         telemetryInstance: new IsolatedTM(),
         clearHandoff: () => {},
         onStateCleared: () => { cleared = true; },
       });
       assert.equal(cleared, true);
+      assert.equal(burnRes.complete, false);
+      assert.ok(burnRes.failures.length > 0);
     `);
   });
 
@@ -440,7 +446,10 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
 
     const lifecycleMod = await import('../../src/legal/session-lifecycle');
     const runSpy = vi.spyOn(lifecycleMod, 'runWarrantyAnalysisSession');
-    const burnSpy = vi.spyOn(lifecycleMod, 'burnWarrantyAppSession').mockResolvedValue(undefined);
+    const burnSpy = vi.spyOn(lifecycleMod, 'burnWarrantyAppSession').mockResolvedValue({
+      complete: false,
+      failures: ['IndexedDB delete blocked for warranty-watch'],
+    });
     const { App } = await import('../../src/App');
     const { Header } = await import('../../src/components/Header');
     const { WarrantyInput } = await import('../../src/components/WarrantyInput');
@@ -483,6 +492,12 @@ describe('WarrantyWatch TelemetryManager & Privacy Invariants', () => {
 
     await headerProps.onBurnData();
     expect(burnSpy).toHaveBeenCalledTimes(1);
+    const warningCallSeen = stateSetters.some((setter) =>
+      (setter as ReturnType<typeof vi.fn>).mock.calls.some(
+        (args) => typeof args[0] === 'string' && args[0].includes('Burn incomplete')
+      )
+    );
+    expect(warningCallSeen).toBe(true);
 
     vi.doUnmock('react');
     vi.doUnmock('@knowthankyew/privacy-telemetry/react');

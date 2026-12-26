@@ -50,6 +50,11 @@ export function runWarrantyAnalysisSession({
   return result;
 }
 
+export interface BurnWarrantyAppResult {
+  complete: boolean;
+  failures: string[];
+}
+
 export interface BurnWarrantyAppParams {
   telemetryInstance: TelemetryManager;
   clearHandoff: () => void;
@@ -60,8 +65,16 @@ export async function burnWarrantyAppSession({
   telemetryInstance,
   clearHandoff,
   onStateCleared,
-}: BurnWarrantyAppParams): Promise<void> {
-  const cleanupPromises: Promise<unknown>[] = [terminateOcrWorker().catch(() => {})];
+}: BurnWarrantyAppParams): Promise<BurnWarrantyAppResult> {
+  const failures: string[] = [];
+  const recordFailure = (label: string, err: unknown) => {
+    const detail = err instanceof Error ? err.message : String(err);
+    failures.push(`${label}: ${detail}`);
+  };
+
+  const cleanupPromises: Promise<unknown>[] = [
+    terminateOcrWorker().catch((err) => recordFailure('OCR worker termination', err)),
+  ];
   telemetryInstance.burn();
   clearHandoff();
 
@@ -75,22 +88,31 @@ export async function burnWarrantyAppSession({
 
     try {
       runtimeGlobal.localStorage?.clear();
-    } catch {
-      // storage clear best-effort
+    } catch (err) {
+      recordFailure('localStorage.clear', err);
     }
 
     try {
       runtimeGlobal.sessionStorage?.clear();
-    } catch {
-      // storage clear best-effort
+    } catch (err) {
+      recordFailure('sessionStorage.clear', err);
     }
 
     if (runtimeGlobal.caches && typeof runtimeGlobal.caches.keys === 'function') {
       cleanupPromises.push(
         runtimeGlobal.caches
           .keys()
-          .then((keys) => Promise.allSettled(keys.map((k) => runtimeGlobal.caches!.delete(k))))
-          .catch(() => {})
+          .then(async (keys) => {
+            const results = await Promise.allSettled(keys.map((k) => runtimeGlobal.caches!.delete(k)));
+            results.forEach((res, idx) => {
+              if (res.status === 'rejected') {
+                recordFailure(`Cache delete (${keys[idx]})`, res.reason);
+              } else if (res.value === false) {
+                recordFailure(`Cache delete (${keys[idx]})`, 'cache entry was not removed');
+              }
+            });
+          })
+          .catch((err) => recordFailure('caches.keys', err))
       );
     }
 
@@ -108,6 +130,15 @@ export async function burnWarrantyAppSession({
           }
         });
 
+      const deleteDbs = async (names: string[]) => {
+        const results = await Promise.allSettled(names.map((name) => deleteDbByName(name)));
+        results.forEach((res, idx) => {
+          if (res.status === 'rejected') {
+            recordFailure(`IndexedDB (${names[idx]})`, res.reason);
+          }
+        });
+      };
+
       if (typeof idb.databases === 'function') {
         cleanupPromises.push(
           idb
@@ -116,13 +147,13 @@ export async function burnWarrantyAppSession({
               const names = dbs
                 .map((db) => db.name)
                 .filter((name): name is string => typeof name === 'string' && name.length > 0);
-              await Promise.allSettled(names.map((name) => deleteDbByName(name)));
+              await deleteDbs(names);
             })
-            .catch(() => {})
+            .catch((err) => recordFailure('indexedDB.databases', err))
         );
       } else {
         const knownDbs = ['warranty-watch', 'warranty-watch-storage', 'keyval-store'];
-        cleanupPromises.push(Promise.allSettled(knownDbs.map((name) => deleteDbByName(name))));
+        cleanupPromises.push(deleteDbs(knownDbs));
       }
     }
 
@@ -132,4 +163,9 @@ export async function burnWarrantyAppSession({
   } finally {
     onStateCleared?.();
   }
+
+  return {
+    complete: failures.length === 0,
+    failures,
+  };
 }
